@@ -1,0 +1,9 @@
+.env
+.git
+.idea
+BazarakiBot
+bazaraki-bot
+data
+seen.json
+tmp
+docs

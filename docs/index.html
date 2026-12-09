@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Bazaraki filters</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/@geoman-io/leaflet-geoman-free@2.17.0/dist/leaflet-geoman.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/@geoman-io/leaflet-geoman-free@2.17.0/dist/leaflet-geoman.js"></script>
+<style>
+  body {
+    margin: 0; padding: 12px 14px 80px;
+    font: 15px/1.4 -apple-system, system-ui, sans-serif;
+    background: var(--tg-theme-bg-color, #fff);
+    color: var(--tg-theme-text-color, #000);
+  }
+  h2 { font-size: 16px; margin: 20px 0 8px; }
+  .hint { color: var(--tg-theme-hint-color, #888); font-size: 13px; margin: 6px 0 0; }
+  #map { height: 320px; border-radius: 10px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chips label {
+    padding: 6px 12px; border-radius: 16px; cursor: pointer; user-select: none;
+    background: var(--tg-theme-secondary-bg-color, #eee);
+  }
+  .chips input { display: none; }
+  .chips label:has(input:checked) {
+    background: var(--tg-theme-button-color, #2481cc);
+    color: var(--tg-theme-button-text-color, #fff);
+  }
+  .range { display: flex; gap: 8px; align-items: center; }
+  select {
+    flex: 1; padding: 8px; font-size: 15px; border-radius: 8px; border: 0;
+    background: var(--tg-theme-secondary-bg-color, #eee);
+    color: var(--tg-theme-text-color, #000);
+  }
+  #debug { white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  #save { display: none; width: 100%; padding: 12px; margin-top: 20px; font-size: 16px; }
+</style>
+</head>
+<body>
+
+<h2>Area</h2>
+<div id="map"></div>
+<p class="hint">Draw an area with the polygon or rectangle tool, drag corners to adjust,
+  or remove it with the trash tool to search the whole city.</p>
+
+<div id="form"></div>
+<button id="save">Save filters</button>
+<pre id="debug"></pre>
+
+<script>
+// Filters of Bazaraki's "apartments, flats to rent" category, as in its
+// own search form. Keys are the search URL query params.
+const prices = [25, 50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 800, 900, 1000,
+  1250, 1500, 1750, 2000, 3000, 4000, 5000].map(v => [String(v), '€' + v]);
+const areas = [10, 15, 20, 30, 40, 50, 75, 100, 125, 150, 175, 200, 250, 300, 350, 400,
+  450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000].map(v => [String(v), v + ' m²']);
+const years = [];
+for (let y = 2026; y >= 1994; y--) years.push([String(y), String(y)]);
+
+const FILTERS = [
+  {key: 'attrs__number-of-bedrooms', label: 'Bedrooms', kind: 'multi', options: [
+    ['0', 'Studio'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6+']]},
+  {key: 'price', label: 'Price', kind: 'range', options: prices},
+  {key: 'attrs__type', label: 'Type', kind: 'multi', options: [['5', 'Apartment'], ['8', 'Penthouse']]},
+  {key: 'attrs__area', label: 'Property area', kind: 'range', options: areas},
+  {key: 'attrs__furnishing', label: 'Furnishing', kind: 'multi', options: [
+    ['1', 'Fully furnished'], ['2', 'Semi-furnished'], ['3', 'Unfurnished'], ['4', 'Appliances only']]},
+  {key: 'attrs__must-haves', label: 'Must-haves', kind: 'multi', options: [
+    ['1', 'Pool'], ['2', 'Garden'], ['4', 'Elevator'], ['5', 'Alarm'], ['6', 'Fireplace'],
+    ['7', 'Balcony'], ['8', 'Playroom'], ['9', 'Attic/Loft'], ['10', 'Storage room']]},
+  {key: 'attrs__pets', label: 'Pets', kind: 'select', options: [['1', 'Allowed'], ['2', 'Not allowed']]},
+  {key: 'attrs__online-viewing', label: 'Online viewing', kind: 'select', options: [['10', 'Yes'], ['20', 'No']]},
+  {key: 'attrs__construction-year', label: 'Construction year', kind: 'range', options: years},
+];
+
+const tg = window.Telegram && Telegram.WebApp;
+const inTelegram = !!(tg && tg.initData);
+const initial = new URLSearchParams(location.search); // filters from the bot
+const handled = new Set(['polygon']);
+
+// ---------- form ----------
+const form = document.getElementById('form');
+
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  Object.assign(e, attrs);
+  e.append(...children);
+  return e;
+}
+
+function selectOf(name, options, value) {
+  const s = el('select', {name});
+  s.append(el('option', {value: '', textContent: 'Any'}));
+  for (const [v, l] of options) s.append(el('option', {value: v, textContent: l, selected: v === value}));
+  return s;
+}
+
+for (const f of FILTERS) {
+  form.append(el('h2', {textContent: f.label}));
+  if (f.kind === 'multi') {
+    handled.add(f.key);
+    const checked = new Set(initial.getAll(f.key));
+    const box = el('div', {className: 'chips'});
+    for (const [v, l] of f.options) {
+      box.append(el('label', {}, el('input', {type: 'checkbox', name: f.key, value: v, checked: checked.has(v)}), l));
+    }
+    form.append(box);
+  } else if (f.kind === 'range') {
+    const min = f.key + '_min', max = f.key + '_max';
+    handled.add(min); handled.add(max);
+    form.append(el('div', {className: 'range'},
+      selectOf(min, f.options, initial.get(min)), '–', selectOf(max, f.options, initial.get(max))));
+  } else {
+    handled.add(f.key);
+    form.append(el('div', {className: 'range'}, selectOf(f.key, f.options, initial.get(f.key))));
+  }
+}
+
+// ---------- map ----------
+// Google encoded polyline, the format Bazaraki uses for the area.
+function decodePolyline(s) {
+  const pts = [];
+  let i = 0, lat = 0, lng = 0;
+  while (i < s.length) {
+    const d = [];
+    for (let k = 0; k < 2; k++) {
+      let r = 0, sh = 0, b;
+      do { b = s.charCodeAt(i++) - 63; r |= (b & 0x1f) << sh; sh += 5; } while (b >= 0x20);
+      d.push(r & 1 ? ~(r >> 1) : r >> 1);
+    }
+    lat += d[0]; lng += d[1];
+    pts.push([lat / 1e5, lng / 1e5]);
+  }
+  return pts;
+}
+
+function encodePolyline(pts) {
+  let out = '', pLat = 0, pLng = 0;
+  const enc = v => {
+    v = v < 0 ? ~(v << 1) : v << 1;
+    let s = '';
+    while (v >= 0x20) { s += String.fromCharCode((0x20 | (v & 0x1f)) + 63); v >>= 5; }
+    return s + String.fromCharCode(v + 63);
+  };
+  for (const [la, ln] of pts) {
+    const lat = Math.round(la * 1e5), lng = Math.round(ln * 1e5);
+    out += enc(lat - pLat) + enc(lng - pLng);
+    pLat = lat; pLng = lng;
+  }
+  return out;
+}
+
+const map = L.map('map').setView([35, 33.15], 9); // Cyprus
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '© OpenStreetMap contributors',
+}).addTo(map);
+
+let area = null;
+if (initial.get('polygon')) {
+  area = L.polygon(decodePolyline(initial.get('polygon'))).addTo(map);
+  map.fitBounds(area.getBounds());
+}
+
+map.pm.addControls({
+  position: 'topleft',
+  drawPolygon: true, drawRectangle: true, editMode: true, removalMode: true,
+  drawMarker: false, drawCircleMarker: false, drawPolyline: false, drawCircle: false,
+  drawText: false, cutPolygon: false, rotateMode: false, dragMode: false,
+});
+// Only one area: a new one replaces the old.
+map.on('pm:create', e => { if (area) area.remove(); area = e.layer; });
+map.on('pm:remove', e => { if (e.layer === area) area = null; });
+
+// ---------- save ----------
+function collect() {
+  const out = new URLSearchParams();
+  for (const input of form.querySelectorAll('input:checked')) out.append(input.name, input.value);
+  for (const s of form.querySelectorAll('select')) if (s.value) out.append(s.name, s.value);
+  if (area) out.set('polygon', encodePolyline(area.getLatLngs()[0].map(p => [p.lat, p.lng])));
+  // Keep filters this page does not know, so saving never drops them.
+  for (const [k, v] of initial) if (!handled.has(k)) out.append(k, v);
+  return out.toString();
+}
+
+function rangeError() {
+  for (const f of FILTERS.filter(f => f.kind === 'range')) {
+    const min = form.querySelector(`[name="${f.key}_min"]`).value;
+    const max = form.querySelector(`[name="${f.key}_max"]`).value;
+    if (min && max && Number(min) > Number(max)) return `${f.label}: minimum is above maximum.`;
+  }
+  return '';
+}
+
+function save() {
+  const err = rangeError();
+  if (err) return inTelegram ? tg.showAlert(err) : alert(err);
+  const data = collect();
+  if (!inTelegram) { document.getElementById('debug').textContent = data; return; }
+  if (data.length > 4096) return tg.showAlert('The area has too many corners; simplify it.');
+  tg.sendData(data); // closes the Mini App; the bot receives the data
+}
+
+if (inTelegram) {
+  tg.ready();
+  tg.expand();
+  if (tg.disableVerticalSwipes) tg.disableVerticalSwipes(); // so map drags don't close the app
+  tg.MainButton.setText('Save filters');
+  tg.MainButton.onClick(save);
+  tg.MainButton.show();
+} else {
+  // Opened in a normal browser: show a button that prints the result.
+  const b = document.getElementById('save');
+  b.style.display = 'block';
+  b.onclick = save;
+}
+</script>
+</body>
+</html>

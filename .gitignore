@@ -1,0 +1,7 @@
+.env
+.idea/
+/BazarakiBot
+/bazaraki-bot
+/data/
+seen.json
+/tmp
