@@ -77,7 +77,9 @@ const FILTERS = [
 ];
 
 const tg = window.Telegram && Telegram.WebApp;
-const inTelegram = !!(tg && tg.initData);
+// initData is empty when opened from a keyboard button, the only launch
+// mode where sendData works; platform is "unknown" outside Telegram.
+const inTelegram = !!(tg && tg.platform && tg.platform !== 'unknown');
 const initial = new URLSearchParams(location.search); // filters from the bot
 const handled = new Set(['polygon']);
 
